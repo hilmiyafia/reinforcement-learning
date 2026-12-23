@@ -15,22 +15,23 @@ add_launcher_args(parser)
 parser.set_defaults(visualizer=["newton_gl"])
 args_cli = parser.parse_args()
 
-# uv run scripts\tools\convert_urdf.py model\model.urdf model_usd
-# uv run blocky/main.py
+# uv run --extra importers isaaclab -p scripts\tools\convert_urdf.py blocky\urdf\model.urdf blocky\usda
+# uv run --extra ov isaaclab -p blocky/main.py --device cuda
 
 BLOCKY_CFG = ArticulationCfg(
   spawn=UsdFileCfg(
     scale=(0.01, 0.01, 0.01),
-    usd_path=r"blocky\model_usd\model\model.usda"),
+    usd_path=r"blocky\usda\model\model.usda"),
   init_state=ArticulationCfg.InitialStateCfg(
-    pos=(0.0, 0.0, 0.0105)),
+    pos=(0.0, 0.0, 0.105)),
   actuators={
     "joint_group": ImplicitActuatorCfg(
       joint_names_expr=[".*"],
-      stiffness=0.0,
-      damping=10.0,
+      stiffness=5.0,
+      damping=0.5,
       joint_effort_limit=0.12,
       joint_velocity_limit=8)})
+
 
 def design_scene():
   cfg = GroundPlaneCfg()
@@ -51,6 +52,7 @@ def design_scene():
 
   scene_entities = {"blocky": blocky}
   return scene_entities, origins
+
 
 def run_simulator(sim: SimulationContext, entities: dict[str, Articulation], origins: torch.Tensor):
   robot = entities["blocky"]
@@ -87,16 +89,14 @@ def run_simulator(sim: SimulationContext, entities: dict[str, Articulation], ori
 
 
 def main():
-  sim_cfg = SimulationCfg(
-    physics=OvPhysxCfg(),
-    device=args_cli.device)
+  sim_cfg = SimulationCfg(physics=OvPhysxCfg(), device=args_cli.device)
   
   scene_cfg = InteractiveSceneCfg(num_envs=1, env_spacing=0.0)
   scene_cfg.world = AssetBaseCfg(prim_path="/World") # type: ignore
   
   with launch_simulation(SimpleNamespace(sim=sim_cfg, scene=scene_cfg), args_cli):
     sim = SimulationContext(sim_cfg)
-    sim.set_camera_view([0.5, 0.0, 0.5], [0.0, 0.0, 0.0])
+    sim.set_camera_view((0.5, 0.0, 0.5), (0.0, 0.0, 0.0))
     
     scene_entities, scene_origins = design_scene()
     scene_origins = torch.tensor(scene_origins, device=sim.device)

@@ -1,160 +1,190 @@
-
-import math
 import torch
-from collections.abc import Sequence
 from isaaclab.sensors import ImuCfg
+from collections.abc import Sequence
 from isaaclab.utils import configclass
 from isaaclab_ov.physics import OvPhysxCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.envs import DirectRLEnvCfg, DirectRLEnv
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
-from isaaclab.visualizers import TrackingCameraCfg, VisualizerCfg
-from isaaclab.utils.math import quat_apply_inverse, sample_uniform
+from isaaclab.utils.math import quat_apply_inverse, quat_apply, sample_uniform
 from isaaclab.sim import SimulationCfg, GroundPlaneCfg, UsdFileCfg, DistantLightCfg
-
-LIGHT_ORIENTATION = (
-  -0.14644663035869598,
-  -0.3535534143447876,
-  -0.3535534143447876,
-  0.8535533547401428)
 
 @configclass
 class BlockySceneCfg(InteractiveSceneCfg):
-  ground = AssetBaseCfg(prim_path="/World/Ground", spawn=GroundPlaneCfg())
+  ground = AssetBaseCfg(prim_path="/World/Ground", spawn=GroundPlaneCfg(color=(0.1, 0.1, 0.1)))
   blocky = ArticulationCfg(
     prim_path="{ENV_REGEX_NS}/Robot",
     spawn=UsdFileCfg(
       scale=(0.01, 0.01, 0.01),
-      usd_path=r"blocky\model_usd\model\model.usda"),
+      usd_path=r"blocky\usda\model\model.usda"),
     init_state=ArticulationCfg.InitialStateCfg(
       pos=(0.0, 0.0, 0.105)),
     actuators={
       "joint_group": ImplicitActuatorCfg(
         joint_names_expr=[".*"],
-        stiffness=0.0,
-        damping=10.0,
+        stiffness=5.0,
+        damping=0.5,
         joint_effort_limit=0.12,
-        joint_velocity_limit=8)})
+        joint_velocity_limit=8.0)})
   light = AssetBaseCfg(
     prim_path="/World/Light",
-    spawn=DistantLightCfg(intensity=2000.0),
-    init_state=AssetBaseCfg.InitialStateCfg(rot=LIGHT_ORIENTATION))
+    spawn=DistantLightCfg(intensity=2000.0, angle=0.01),
+    init_state=AssetBaseCfg.InitialStateCfg(
+      rot=(
+        -0.14644663035869598,
+        -0.3535534143447876,
+        -0.3535534143447876,
+        0.8535533547401428)))
   imu = ImuCfg(prim_path="{ENV_REGEX_NS}/Robot/Geometry/Body")
 
 @configclass
 class BlockyEnvCfg(DirectRLEnvCfg):
-  decimation = 12
+  decimation = 4
   episode_length_s = 10.0
-  action_scale = 50.0
   action_space = 6
-  observation_space = 24
+  observation_space = 27
   state_space = 0
   
   sim = SimulationCfg(
     dt=1 / 120,
     render_interval=decimation,
-    physics=OvPhysxCfg(),
-    visualizer_cfgs=VisualizerCfg(
-      eye=(0.5, 0.0, 0.5),
-      max_visible_envs=1))
+    physics=OvPhysxCfg())
   joints = [
-    "CalfL_joint",
-    "CalfR_joint",
     "HipL_joint",
     "HipR_joint",
     "ThighL_joint",
-    "ThighR_joint"]
+    "ThighR_joint",
+    "CalfL_joint",
+    "CalfR_joint",]
   
-  scene = BlockySceneCfg(num_envs=256, env_spacing=1, replicate_physics=True)
+  scene = BlockySceneCfg(num_envs=256, env_spacing=0.5, replicate_physics=True)
   
+  max_walk_speed = 0.03
+  max_turn_speed = 0.2
   min_body_pos = 0.05
-  initial_angle_range = [-0.25 * math.pi, 0.25 * math.pi]
-  initial_velocity_range = [-0.25 * math.pi, 0.25 * math.pi]
-  
-  rew_scale_alive = 0.0
-  rew_scale_terminated = -2.0
-  rew_scale_velocity = 1.0
-  rew_scale_height = 1.0
-  
-  def __post_init__(self):
-    self.sim.visualizer_cfgs = VisualizerCfg(
-      eye=(0.5, 0.0, 0.5),
-      cameras=[
-        TrackingCameraCfg(
-          eye=(0.5, 0.0, 0.5),
-          lookat=(0.0, 0.0, 0.0),
-          focal_length=24.0)])
+  initial_angle_range = [-0.05 * torch.pi, 0.05 * torch.pi]
+  initial_velocity_range = [-0.05 * torch.pi, 0.05 * torch.pi]
+  playing = False
 
 class BlockyEnv(DirectRLEnv):
   cfg: BlockyEnvCfg
   
+  @property
+  def blocky(self):
+    return self.scene["blocky"]
+  
+  @property
+  def joint_pos(self):
+    return self.blocky.data.joint_pos.torch
+  
+  @property
+  def joint_vel(self):
+    return self.blocky.data.joint_vel.torch
+  
+  @property
+  def angular_vel(self):
+    return self.scene["imu"].data.ang_vel_b.torch
+  
+  @property
+  def default_joint_pos(self):
+    return self.blocky.data.default_joint_pos.torch
+  
+  @property
+  def default_joint_vel(self):
+    return self.blocky.data.default_joint_vel.torch
+  
   def __init__(self, cfg, render_mode: str | None = None, **kwargs):
     super().__init__(cfg, render_mode, **kwargs)
     
-    self.blocky = self.scene["blocky"]
     joint_idxs = []
     for name in self.cfg.joints:
       idx, _ = self.blocky.find_joints(name)
       joint_idxs.append(torch.tensor(idx, device=self.device))
     self.joint_idxs = torch.cat(joint_idxs)
-    self.action_scale = self.cfg.action_scale
         
     idx, _ = self.blocky.find_bodies("Body")
-    self.body_id = torch.tensor(idx, device=self.device)
+    self.body_idx = torch.tensor(idx, device=self.device)[0]
     
-    self.joint_pos = self.blocky.data.joint_pos.torch
-    self.joint_vel = self.blocky.data.joint_vel.torch
+    self.actions = self.default_joint_pos.clone()
+    self.last_actions = self.default_joint_pos.clone()
+    self.last_joint_pos = self.default_joint_pos.clone()
+    self.last_joint_vel = self.default_joint_vel.clone()
+    
+    self.command_turn = torch.zeros(self.num_envs, device=self.device)
+    self.command_speed = torch.zeros(self.num_envs, 2, device=self.device)
     
   def _pre_physics_step(self, actions):
-    self.actions = self.action_scale * actions
+    self.last_joint_vel = self.joint_vel.clone()
+    self.last_joint_pos = self.joint_pos.clone()
+    self.last_actions = self.actions.clone()
+    self.actions = self._project_joint_pos(actions.tanh(), self.joint_idxs)
     
   def _apply_action(self):
-    self.blocky.set_joint_effort_target_index(
-      target=self.actions, 
-      joint_ids=self.joint_idxs)
+    self.blocky.actuators.target_command.set_position_index(
+      value=self.actions, 
+      joint_ids=self.joint_idxs,
+      full_data=True)
+    self.blocky.write_data_to_sim()
     
-  def _get_observations(self):
-    orientation = self.blocky.data.root_quat_w.torch
-    gravity_w = torch.tensor(
-      [0.0, 0.0, -1.0],
-      device=orientation.device
-    ).expand(orientation.shape[0], -1)
-    projected_gravity_b = quat_apply_inverse(
-      orientation,
-      gravity_w)
+  def _local_2_world(self, vector):
+    quaternion = self.blocky.data.body_quat_w[:, self.body_idx]
+    vector = torch.tensor(vector, device=quaternion.device).expand(quaternion.shape[0], -1)
+    return quat_apply(quaternion, vector)
+  
+  def _world_2_local(self, vector):
+    quaternion = self.blocky.data.body_quat_w[:, self.body_idx]
+    vector = torch.tensor(vector, device=quaternion.device).expand(quaternion.shape[0], -1)
+    return quat_apply_inverse(quaternion, vector)
 
-    ang_vel = self.blocky.data.root_ang_vel_b.torch
-    gravity = projected_gravity_b
-    joint_pos_rel = self.joint_pos - self.blocky.data.default_joint_pos.torch
-    joint_vel_rel = self.joint_vel - self.blocky.data.default_joint_vel.torch
-    
-    buffer = [
+  def _get_observations(self):
+    gravity = self._world_2_local((0.0, 0.0, -1.0))
+    joint_pos_rel = self._normalize_joint_pos(self.joint_pos)
+    last_joint_pos_rel = self._normalize_joint_pos(self.last_joint_pos)
+    actions = self._normalize_joint_pos(self.actions, self.joint_idxs)
+    observation = torch.cat((
       gravity,
-      ang_vel,
+      self.angular_vel / self.cfg.max_turn_speed,
+      self.command_turn[:, None],
+      self.command_speed / self.cfg.max_walk_speed,
       joint_pos_rel[:, self.joint_idxs],
-      joint_vel_rel[:, self.joint_idxs],
-      self.actions]
-    obs = torch.cat(buffer, -1)
-    return {"policy": obs}
+      (joint_pos_rel - last_joint_pos_rel)[:, self.joint_idxs],
+      actions), -1)
+    return {"policy": observation}
   
-  def _get_rewards(self):
-    return compute_rewards(
-      self.cfg.rew_scale_alive,
-      self.cfg.rew_scale_terminated,
-      self.cfg.rew_scale_velocity,
-      self.cfg.rew_scale_height,
-      self.blocky.data.body_vel_w[:, self.body_id[0]],
-      self.blocky.data.body_pos_w[:, self.body_id[0]],
-      self.reset_terminated,
-      self.step_dt)
+  def _normalize_joint_pos(self, joint_pos, idxs=None):
+    limit = self.blocky.data.soft_joint_pos_limits.torch
+    if idxs is None:
+      idxs = torch.arange(limit.shape[1])
+    lower = limit[:, idxs, 0]
+    higher = limit[:, idxs, 1]
+    
+    output = joint_pos.clone()
+    output = (output - lower) / (higher - lower)
+    output = output * 2 - 1
+    output[:, 1:] = -output[:, 1:]
+    return output
   
+  def _project_joint_pos(self, joint_pos, idxs=None):
+    limit = self.blocky.data.soft_joint_pos_limits.torch
+    if idxs is None:
+      idxs = torch.arange(limit.shape[1])
+    lower = limit[:, idxs, 0]
+    higher = limit[:, idxs, 1]
+    
+    output = joint_pos.clone()
+    output[:, 1:] = -output[:, 1:]
+    output = output * 0.5 + 0.5
+    return output * (higher - lower) + lower
+    
   def _get_dones(self):
-    self.joint_pos = self.blocky.data.joint_pos.torch
-    self.joint_vel = self.blocky.data.joint_vel.torch
-    body_pos = self.blocky.data.body_pos_w[:, self.body_id[0]]
-    time_out = self.episode_length_buf >= self.max_episode_length
+    body_pos = self.blocky.data.body_pos_w[:, self.body_idx]
     falling = body_pos[:, 2] < self.cfg.min_body_pos    
+    
+    if self.cfg.playing:
+      time_out = torch.zeros_like(self.episode_length_buf)
+    else:
+      time_out = self.episode_length_buf >= self.max_episode_length
     return falling, time_out
   
   def _reset_idx(self, env_ids: Sequence[int] | None):
@@ -167,8 +197,8 @@ class BlockyEnv(DirectRLEnv):
     
     super()._reset_idx(env_ids)
     
-    joint_pos = self.blocky.data.default_joint_pos.torch[env_ids].clone()
-    joint_vel = self.blocky.data.default_joint_vel.torch[env_ids].clone()
+    joint_pos = self.default_joint_pos[env_ids].clone()
+    joint_vel = self.default_joint_vel[env_ids].clone()
     for i in self.joint_idxs:
       joint_pos[:, i] += sample_uniform(
         self.cfg.initial_angle_range[0],
@@ -199,20 +229,70 @@ class BlockyEnv(DirectRLEnv):
     self.blocky.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
     self.blocky.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
     
-def compute_rewards(
-  rew_scale_alive,
-  rew_scale_terminated,
-  rew_scale_velocity,
-  rew_scale_height,
-  velocity, 
-  position,
-  terminated, 
-  step_dt):
-  rew_alive = rew_scale_alive * (1.0 - terminated.float())
-  rew_termination = rew_scale_terminated * terminated.float()
-  rew_velocity = rew_scale_velocity * velocity[:, 0]
-  rew_velocity = torch.nan_to_num(rew_velocity, -2)
-  rew_position = rew_scale_height * position[:, 2]
-  rew_position = torch.nan_to_num(rew_position, -2)
-  total_reward = (rew_alive + rew_termination + rew_velocity + rew_position) * step_dt
-  return total_reward
+    self.actions[env_ids] = joint_pos.clone()
+    self.last_actions[env_ids] = joint_pos.clone()
+    self.last_joint_pos[env_ids] = joint_pos.clone()
+    self.last_joint_vel[env_ids] = joint_vel.clone()
+    
+    command_turn = torch.zeros_like(self.command_turn) * self.cfg.max_turn_speed
+    command_speed = torch.randint_like(self.command_speed, -1, 2) * self.cfg.max_walk_speed
+    command_speed[:, 1] = 0
+    self.command_turn[env_ids] = command_turn[env_ids]
+    self.command_speed[env_ids] = command_speed[env_ids]
+    
+  def _get_rewards(self):
+    total_reward = (
+      self._rew_track_lin()
+      + self._rew_track_ang()
+      + self._rew_flat_orientation()
+      # + self._rew_action_rate()
+      # + self._rew_dof_acc()
+      # + self._rew_ankle_lim()
+      + self._rew_joint_pos()
+      # + self._rew_height()
+      + self._rew_termination() * 2
+    ) * self.step_dt
+    return total_reward
+  
+  def _rew_termination(self):
+    return -self.reset_terminated.float()
+  
+  def _rew_track_lin(self):
+    velocity = self.blocky.data.root_lin_vel_b[:, :2]
+    target = self.command_speed
+    error = (velocity - target).abs().mean(1) / self.cfg.max_walk_speed
+    return -error
+  
+  def _rew_track_ang(self):
+    omega = self.angular_vel[:, 2]
+    target = self.command_turn 
+    error = (omega - target).abs() / self.cfg.max_turn_speed
+    return -error
+  
+  def _rew_flat_orientation(self):
+    return self._local_2_world((0.0, 0.0, 1.0))[:, 2]
+  
+  def _rew_action_rate(self):
+    error = (self.actions - self.last_actions).abs().mean(1)
+    return -error
+  
+  def _rew_dof_acc(self):
+    error = (self.joint_vel - self.last_joint_vel).abs().mean(1)
+    return -error
+  
+  def _rew_ankle_lim(self):
+    normalized = self._normalize_joint_pos(self.joint_pos)
+    error = (normalized.abs() - 0.5).clamp(min=0).mean(1)
+    return -error
+  
+  def _rew_joint_pos(self):
+    position = self.joint_pos
+    target = self.default_joint_pos
+    error = (position - target).abs().mean(1)
+    return -error
+  
+  def _rew_height(self):
+    return self.blocky.data.body_pos_w[:, self.body_idx, 2]
+    
+  def _rew_foot_slip(self):
+    pass
