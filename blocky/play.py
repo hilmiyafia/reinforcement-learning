@@ -56,7 +56,7 @@ with launch_simulation(SimpleNamespace(sim=env_cfg.sim, scene=env_cfg.scene), ar
   agent_cfg = PPORunnerCfg()
   params = getattr(agent_cfg, "to_dict")()
   runner = OnPolicyRunner(env, params, device="cuda")
-  runner.load(r"logs\rsl_rl\blocky-3-backward\model_3800.pt")
+  runner.load(r"logs\rsl_rl\blocky\model_4999.pt")
   policy = runner.get_inference_policy(device="cuda")
   policy = policy.eval()
 
@@ -73,11 +73,11 @@ with launch_simulation(SimpleNamespace(sim=env_cfg.sim, scene=env_cfg.scene), ar
   body_id = unwrapped.body_idx
   blocky = unwrapped.scene["blocky"]
   
-  cam_dist = 0.4
+  cam_distance = 0.4
   cam_height = 0.2
-  cam_pos = numpy.array((0.0, cam_dist, cam_height))
-  center = blocky.data.body_pos_w.torch[0, body_id].cpu().numpy()
-  sim.set_camera_view(tuple(cam_pos), tuple(center))   
+  cam_position = numpy.array((0.0, cam_distance, cam_height))
+  cam_target = blocky.data.body_pos_w.torch[0, body_id].cpu().numpy()
+  sim.set_camera_view(tuple(cam_position), tuple(cam_target))   
   
   while True:
     with torch.inference_mode():     

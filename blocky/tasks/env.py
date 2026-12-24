@@ -114,6 +114,13 @@ class BlockyEnv(DirectRLEnv):
     self.command_turn = torch.zeros(self.num_envs, device=self.device)
     self.command_speed = torch.zeros(self.num_envs, 2, device=self.device)
     
+    self.start_position = torch.zeros(self.num_envs, 2, device=self.device)
+    self.start_direction = torch.zeros(self.num_envs, 2, device=self.device)
+    self.reward_velocity = torch.zeros(self.num_envs, device=self.device)
+    self.reward_omega = torch.zeros(self.num_envs, device=self.device)
+    self.reward_straight = torch.zeros(self.num_envs, device=self.device)
+    self.reward_counter = torch.zeros(self.num_envs, device=self.device)
+    
   def _pre_physics_step(self, actions):
     self.last_joint_vel = self.joint_vel.clone()
     self.last_joint_pos = self.joint_pos.clone()
@@ -127,6 +134,16 @@ class BlockyEnv(DirectRLEnv):
       full_data=True)
     self.blocky.write_data_to_sim()
     
+  def step(self, action):
+    results = super().step(action)
+    
+    self.reward_velocity += self._rew_track_lin()
+    self.reward_omega += self._rew_track_ang()
+    self.reward_straight += self._rew_straight()
+    self.reward_counter += 1
+    
+    return results
+  
   def _local_2_world(self, vector):
     quaternion = self.blocky.data.body_quat_w[:, self.body_idx]
     vector = torch.tensor(vector, device=quaternion.device).expand(quaternion.shape[0], -1)
@@ -193,7 +210,16 @@ class BlockyEnv(DirectRLEnv):
     assert env_ids is not None
       
     survived = self.reset_time_outs[env_ids].float()
-    self.extras.setdefault("log", {})["Metrics/success_rate"] = survived.mean()
+    self.extras.setdefault("log", {})["Metrics/Success_Rate"] = survived.mean()
+    
+    velocity = self.reward_velocity[env_ids] / self.reward_counter[env_ids]
+    self.extras.setdefault("log", {})["Metrics/Velocity_Reward"] = velocity.mean()
+    
+    omega = self.reward_omega[env_ids] / self.reward_counter[env_ids]
+    self.extras.setdefault("log", {})["Metrics/Omega_Reward"] = omega.mean()
+    
+    straight = self.reward_straight[env_ids] / self.reward_counter[env_ids]
+    self.extras.setdefault("log", {})["Metrics/Straight_Reward"] = straight.mean()
     
     super()._reset_idx(env_ids)
     
@@ -240,11 +266,19 @@ class BlockyEnv(DirectRLEnv):
     self.command_turn[env_ids] = command_turn[env_ids]
     self.command_speed[env_ids] = command_speed[env_ids]
     
+    self.start_position[env_ids] = self.blocky.data.body_pos_w.torch[env_ids, self.body_idx, :2]
+    self.start_direction[env_ids] = self._local_2_world((1.0, 0.0, 0.0))[env_ids, :2]
+    self.reward_velocity[env_ids] = 0
+    self.reward_omega[env_ids] = 0
+    self.reward_straight[env_ids] = 0
+    self.reward_counter[env_ids] = 0
+    
   def _get_rewards(self):
     total_reward = (
       self._rew_track_lin()
       + self._rew_track_ang()
       + self._rew_flat_orientation()
+      + self._rew_straight()
       # + self._rew_action_rate()
       # + self._rew_dof_acc()
       # + self._rew_ankle_lim()
@@ -253,6 +287,13 @@ class BlockyEnv(DirectRLEnv):
       + self._rew_termination() * 2
     ) * self.step_dt
     return total_reward
+  
+  def _rew_straight(self):
+    vector_a = self.start_direction
+    vector_b = self.blocky.data.body_pos_w.torch[:, self.body_idx, :2] - self.start_position
+    magnitude = vector_b.square().sum(1, True).sqrt()
+    vector_b = vector_b / magnitude
+    return torch.where(magnitude[:, 0] > 1e-3, (vector_a * vector_b).sum(1).abs(), torch.ones_like(magnitude)[:, 0])
   
   def _rew_termination(self):
     return -self.reset_terminated.float()
